@@ -1,0 +1,376 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Sign Language → Text (Demo)</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <style>
+    body { font-family: Arial, Helvetica, sans-serif; margin: 12px; background:#fafafa; color:#111; }
+    h1 { font-size:20px; margin-bottom:6px; }
+    #app { display:flex; gap:12px; flex-wrap:wrap; }
+    #videoWrap { position:relative; width:640px; max-width:100%; }
+    video, canvas { width:100%; border-radius:8px; background:#222; }
+    .panel { flex:1 1 320px; min-width:280px; }
+    .controls { margin-top:8px; display:flex; flex-wrap:wrap; gap:8px; }
+    button, select, input[type="text"] { padding:8px 10px; font-size:14px; border-radius:6px; border:1px solid #ccc; background:#fff; cursor:pointer; }
+    .status { margin-top:10px; padding:10px; border-radius:8px; background:#fff; border:1px solid #eee; }
+    .datasetList { max-height:120px; overflow:auto; padding:6px; border:1px dashed #ddd; background:#fff; margin-top:6px; border-radius:6px; }
+    .bigText { font-size:18px; font-weight:600; }
+    .outputSentence { margin-top:12px; padding:10px; background:#fff; border-radius:8px; border:1px solid #eee; min-height:48px; }
+    .hint { color:#666; font-size:13px; margin-top:6px; }
+  </style>
+</head>
+<body>
+  <h1>Sign Language → Text (in-browser demo)</h1>
+  <div class="hint">Quick: choose or create labels, record several samples for each label, then press <b>Start Recognition</b>.</div>
+  <div id="app">
+    <div id="videoWrap">
+      <video id="webcam" autoplay playsinline></video>
+      <canvas id="overlay"></canvas>
+    </div>
+
+    <div class="panel">
+      <div>
+        <label for="labelInput">New / Selected Label:</label><br>
+        <input id="labelInput" type="text" placeholder="e.g. Hello / Thanks / Yes" />
+        <div class="controls">
+          <button id="addLabelBtn">Add Label</button>
+          <select id="labelsSelect" size="4" style="width:100%;"></select>
+        </div>
+
+        <div class="controls" style="margin-top:8px;">
+          <button id="recordSampleBtn">Record Sample (1s)</button>
+          <button id="clearLabelBtn">Clear Selected Label Samples</button>
+          <button id="downloadBtn">Download Dataset</button>
+          <input type="file" id="uploadInput" style="display:none"/>
+          <button id="uploadBtn">Upload Dataset</button>
+        </div>
+
+        <div class="status">
+          <div class="bigText">Live Prediction: <span id="livePred">—</span></div>
+          <div class="hint">Confidence smoothing & majority voting applied.</div>
+        </div>
+
+        <div style="margin-top:8px;">
+          <button id="startRecBtn">Start Recognition</button>
+          <button id="stopRecBtn" disabled>Stop</button>
+          <button id="clearSentenceBtn">Clear Sentence</button>
+        </div>
+
+        <div class="outputSentence" id="sentenceOut"></div>
+
+        <div style="margin-top:8px;">
+          <div><b>Dataset</b></div>
+          <div class="datasetList" id="datasetInfo">No labels yet.</div>
+        </div>
+
+        <div class="hint">
+          Tips: Collect at least 20–50 samples per label. Keep consistent lighting, put hand roughly centered, and avoid fast motion.
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MediaPipe Hands dependencies -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+
+  <script>
+  // ---------- Utility functions ----------
+  function flattenLandmarks(landmarks) {
+    // landmarks: array of {x,y,z} for 21 points
+    // normalize: translate so wrist (0) is origin and scale by max distance
+    if (!landmarks || landmarks.length === 0) return null;
+    const base = landmarks[0];
+    const pts = landmarks.map(p => [p.x - base.x, p.y - base.y, p.z - base.z]);
+    // compute scale (max L2)
+    let maxDist = 1e-6;
+    for (const p of pts) {
+      const d = Math.hypot(p[0], p[1], p[2]);
+      if (d > maxDist) maxDist = d;
+    }
+    const flat = [];
+    for (const p of pts) {
+      flat.push(p[0] / maxDist, p[1] / maxDist, p[2] / maxDist);
+    }
+    return flat; // length 63
+  }
+
+  function euclidean(a,b) {
+    let s = 0;
+    for (let i=0;i<a.length;i++){ const d=a[i]-b[i]; s += d*d; }
+    return Math.sqrt(s);
+  }
+
+  // ---------- KNN Classifier ----------
+  class KNNClassifier {
+    constructor(k=5) { this.k=k; this.samples = []; /* {label, vector} */ }
+    addSample(label, vector) { this.samples.push({label, vector}); }
+    clearLabel(label) { this.samples = this.samples.filter(s => s.label !== label); }
+    getCounts() { // returns counts per label
+      const m = {};
+      for (const s of this.samples) m[s.label] = (m[s.label]||0)+1;
+      return m;
+    }
+    predict(vector) {
+      if (this.samples.length === 0) return {label:null, score:0};
+      const distances = this.samples.map(s => ({label:s.label, d: euclidean(s.vector, vector)}));
+      distances.sort((a,b)=>a.d-b.d);
+      const kNearest = distances.slice(0,this.k);
+      const votes = {};
+      for (const n of kNearest) votes[n.label] = (votes[n.label]||0)+1;
+      // majority vote
+      let bestLabel = null, bestVotes=0;
+      for (const l in votes) if (votes[l]>bestVotes){ bestVotes=votes[l]; bestLabel=l; }
+      // compute simple confidence = votes/k
+      const conf = bestVotes / this.k;
+      return {label: bestLabel, score: conf};
+    }
+    toJSON() { return JSON.stringify(this.samples); }
+    fromJSON(json) { try { const arr = JSON.parse(json); this.samples = arr; return true; } catch(e){ return false; } }
+  }
+
+  // ---------- App State ----------
+  const knn = new KNNClassifier(5);
+  let lastFlatten = null;
+  let recognizing = false;
+  let predictionHistory = [];
+  const historyLen = 8;
+  const video = document.getElementById('webcam');
+  const canvas = document.getElementById('overlay');
+  const ctx = canvas.getContext('2d');
+  const labelsSelect = document.getElementById('labelsSelect');
+  const labelInput = document.getElementById('labelInput');
+  const datasetInfo = document.getElementById('datasetInfo');
+  const livePred = document.getElementById('livePred');
+  const sentenceOut = document.getElementById('sentenceOut');
+
+  function refreshDatasetInfo(){
+    const counts = knn.getCounts();
+    if (Object.keys(counts).length === 0) { datasetInfo.innerText = "No labels yet."; return; }
+    datasetInfo.innerHTML = "";
+    for (const l in counts) {
+      const div = document.createElement('div');
+      div.textContent = `${l}: ${counts[l]} samples`;
+      datasetInfo.appendChild(div);
+    }
+  }
+
+  // ---------- MediaPipe Hands Setup ----------
+  const hands = new Hands({
+    locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+  });
+  hands.setOptions({
+    maxNumHands: 1,
+    modelComplexity: 1,
+    minDetectionConfidence: 0.6,
+    minTrackingConfidence: 0.5
+  });
+
+  hands.onResults(onResults);
+
+  let camera = null;
+  function startCamera() {
+    canvas.width = video.clientWidth;
+    canvas.height = video.clientHeight;
+    camera = new Camera(video, {
+      onFrame: async () => { await hands.send({image: video}); },
+      width: 640, height: 480
+    });
+    camera.start();
+  }
+
+  function onResults(results) {
+    // draw
+    ctx.clearRect(0,0,canvas.width,canvas.height);
+    if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+      const landmarks = results.multiHandLandmarks[0];
+      drawConnectors(ctx, landmarks, HAND_CONNECTIONS, {color:'#00FFAA', lineWidth:2});
+      drawLandmarks(ctx, landmarks, {color:'#FF0066', lineWidth:1});
+      const flat = flattenLandmarks(landmarks);
+      lastFlatten = flat;
+    } else {
+      lastFlatten = null;
+    }
+
+    // run recognition if enabled
+    if (recognizing && lastFlatten) {
+      const pred = knn.predict(lastFlatten);
+      // push to history
+      predictionHistory.push(pred);
+      if (predictionHistory.length > historyLen) predictionHistory.shift();
+      // majority over history
+      const votes = {};
+      for (const p of predictionHistory) {
+        if (!p.label) continue;
+        votes[p.label] = (votes[p.label]||0)+p.score;
+      }
+      let best = null, bestScore = 0;
+      for (const l in votes) { if (votes[l] > bestScore) { bestScore = votes[l]; best = l; } }
+      if (best && bestScore >= 0.8) {
+        livePred.innerText = `${best} (${(bestScore).toFixed(2)})`;
+      } else {
+        livePred.innerText = "—";
+      }
+    } else {
+      // if not recognizing, show best single-frame prediction (for debugging)
+      if (lastFlatten) {
+        const p = knn.predict(lastFlatten);
+        if (p.label && p.score >= 0.5) livePred.innerText = `${p.label} (${p.score.toFixed(2)})`;
+        else livePred.innerText = "—";
+      } else {
+        livePred.innerText = "No hand detected";
+      }
+    }
+  }
+
+  // ---------- UI Actions ----------
+  document.getElementById('addLabelBtn').onclick = () => {
+    const label = labelInput.value.trim();
+    if (!label) { alert('Enter a label name first'); return; }
+    // add to select if not present
+    for (let i=0;i<labelsSelect.options.length;i++) if (labelsSelect.options[i].value === label) { labelsSelect.selectedIndex = i; refreshDatasetInfo(); return; }
+    const opt = document.createElement('option'); opt.value = label; opt.text = label;
+    labelsSelect.appendChild(opt);
+    labelsSelect.value = label;
+    labelInput.value = '';
+    refreshDatasetInfo();
+  };
+
+  document.getElementById('recordSampleBtn').onclick = async () => {
+    const sel = labelsSelect.value;
+    if (!sel) { alert('Select or add a label first'); return; }
+    if (!lastFlatten) { alert('No hand detected. Put your hand in the camera and try again.'); return; }
+    // record short burst (100–300ms * frames) for stability. Collect 12 frames ~ 0.3s at 30fps.
+    const framesToCollect = 15;
+    const collected = [];
+    const start = Date.now();
+    const timeout = 3000;
+    let collectedFrames = 0;
+    const recLoop = () => {
+      return new Promise((res) => {
+        const check = () => {
+          if (lastFlatten) {
+            collected.push(lastFlatten.slice()); collectedFrames++;
+          }
+          if (collectedFrames >= framesToCollect) return res(true);
+          if (Date.now() - start > timeout) return res(false);
+          requestAnimationFrame(check);
+        };
+        check();
+      });
+    };
+    const ok = await recLoop();
+    if (!ok) { alert('Could not collect enough frames. Try again with steady hand.'); return; }
+    // average the frames into one vector
+    const avg = new Array(collected[0].length).fill(0);
+    for (const f of collected) for (let i=0;i<f.length;i++) avg[i]+=f[i];
+    for (let i=0;i<avg.length;i++) avg[i]/=collected.length;
+    knn.addSample(sel, avg);
+    refreshDatasetInfo();
+  };
+
+  document.getElementById('clearLabelBtn').onclick = () => {
+    const sel = labelsSelect.value;
+    if (!sel) { alert('Select a label to clear'); return; }
+    if (!confirm(`Delete all samples for label "${sel}"?`)) return;
+    knn.clearLabel(sel);
+    refreshDatasetInfo();
+  };
+
+  document.getElementById('downloadBtn').onclick = () => {
+    const json = knn.toJSON();
+    const blob = new Blob([json], {type:'application/json'});
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = 'sign_dataset.json'; document.body.appendChild(a); a.click(); a.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  document.getElementById('uploadBtn').onclick = () => document.getElementById('uploadInput').click();
+  document.getElementById('uploadInput').onchange = (e) => {
+    const file = e.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const ok = knn.fromJSON(reader.result);
+      if (!ok) { alert('Invalid dataset file'); return; }
+      // also populate label select from samples
+      labelsSelect.innerHTML = '';
+      const set = new Set(knn.samples.map(s=>s.label));
+      for (const l of set) {
+        const opt = document.createElement('option'); opt.value = l; opt.text = l;
+        labelsSelect.appendChild(opt);
+      }
+      refreshDatasetInfo();
+      alert('Dataset loaded. Samples: ' + knn.samples.length);
+    };
+    reader.readAsText(file);
+  };
+
+  document.getElementById('startRecBtn').onclick = () => {
+    if (knn.samples.length === 0) { if (!confirm('No training samples present. Recognition will not work well. Continue?')) return; }
+    recognizing = true; predictionHistory = [];
+    document.getElementById('startRecBtn').disabled = true;
+    document.getElementById('stopRecBtn').disabled = false;
+  };
+  document.getElementById('stopRecBtn').onclick = () => {
+    recognizing = false;
+    document.getElementById('startRecBtn').disabled = false;
+    document.getElementById('stopRecBtn').disabled = true;
+  };
+
+  document.getElementById('clearSentenceBtn').onclick = () => sentenceOut.innerText = '';
+
+  // on double-click of livePred, append label to sentence
+  livePred.onclick = () => {
+    const labelText = livePred.innerText.split(' ')[0];
+    if (labelText && labelText !== '—' && labelText !== 'No') sentenceOut.innerText += (sentenceOut.innerText ? ' ' : '') + labelText;
+  };
+
+  // When new samples added, ensure select shows labels
+  const origAddSample = knn.addSample.bind(knn);
+  knn.addSample = function(label, vector) {
+    origAddSample(label, vector);
+    // update select if needed
+    let found=false;
+    for (let i=0;i<labelsSelect.options.length;i++) if (labelsSelect.options[i].value===label) { found=true; break; }
+    if (!found) {
+      const opt=document.createElement('option'); opt.value=label; opt.text=label; labelsSelect.appendChild(opt);
+    }
+  };
+
+  // ---------- Init ----------
+  async function init() {
+    // try to start webcam
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+      video.srcObject = stream;
+      video.onloadedmetadata = () => {
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+      };
+      startCamera();
+    } catch (e) {
+      alert('Camera access denied or not available. Please allow camera and reload.');
+    }
+    refreshDatasetInfo();
+  }
+
+  init();
+
+  // ---------- Extra: small example starter samples (optional) ----------
+  // NOTE: These are intentionally NOT real labeled landmark arrays.
+  // You should collect your own dataset using "Record Sample".
+  // If you want, uncomment the following code to preload an empty set or tiny seed.
+  /*
+  // Example of how to add seed samples programmatically:
+  // for (let i=0;i<3;i++) knn.addSample('Hello', new Array(63).fill(0).map(()=>Math.random()*0.02-0.01));
+  // for (let i=0;i<3;i++) knn.addSample('Thanks', new Array(63).fill(0).map(()=>Math.random()*0.02-0.01+0.1));
+  // refreshDatasetInfo();
+  */
+
+  </script>
+</body>
+</html>
